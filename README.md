@@ -340,9 +340,9 @@ Behavior settings:
 - **`broker.postgres.lease_duration`** (default: `30s`): range-claim lifetime for crash recovery
 - **`broker.postgres.max_attempts`** (default: `5`): delivery attempts per (topic, subscription, sequence) before the event is skipped for that subscription
 - **`broker.postgres.retry_backoff`** (default: `200ms`): released-range reclaim delay
-- **`broker.postgres.retention`** (default: `24h`): how long events are kept; older daily partitions are dropped by the maintenance routine. Partitions are shared by every client of the database, so the shortest configured retention governs drops for all subscriptions — keep the value uniform per database, and treat it as an upper bound on how far a subscription may lag before unreceived events are reconciled away
+- **`broker.postgres.retention`** (default: `24h`): each subscriber passes its configured window to the maintenance routine, which drops expired daily partitions. Partitions are shared across the database, so the shortest window of any caller governs drops for every topic and subscription. Keep the value uniform per database. A subscription that falls behind dropped partitions loses those events
 
-**Schema prerequisite:** the backend issues no DDL itself. The schema and the `broker_maintenance` routine must exist before startup. The schema comes from the `event_store` migrations (below). The maintenance routine is not part of the migrations yet, so install it separately until it ships as a migration. Partition pre-creation and rotation run through that routine, which the backend's retention reaper invokes.
+**Schema prerequisite.** Apply the `event_store` migrations before startup. They install the `broker_maintenance` routine, which the retention reaper calls to create and rotate partitions.
 
 **Migrations:** the `event_store` schema ships as versioned SQL migrations embedded in `broker/eventstore`. A migration executor applies them with `broker.MigrateEventStore(ctx, logger)`. In HyperFleet, the planned executor is the Sentinel chart's init container; adapter deployments run no migrations.
 
@@ -370,7 +370,9 @@ CREATE SCHEMA event_store AUTHORIZATION event_store_migrate;
 
 Do not grant `CONNECT` to any other role, including any role that `hyperfleet-operator` holds. The migrations grant `event_store_app` schema `USAGE` and `SELECT, INSERT, UPDATE` on the event-log tables, and `DELETE` on `broker_event_attempts` only. `event_store_app` gets no DDL and no `DELETE` on the other tables. No other role gets schema or table access.
 
-**Maintenance lifecycle:** the retention reaper runs from subscribers — once immediately at startup, then every minute — and the routine pre-creates tomorrow's partition, so a deployment that publishes must run at least one subscriber; a publisher-only process performs no rotation. Every subscriber replica invokes the routine; its operations are idempotent, and a pass that loses a concurrent creation race retries on the next interval.
+**Maintenance lifecycle.** Each subscriber replica starts a retention reaper on its first subscription. The reaper runs immediately and then every minute. The routine creates today's and tomorrow's UTC partitions. A publisher-only process performs no rotation. A deployment that publishes must keep at least one subscriber running, or call the routine from an external scheduler at least daily for as long as publishing continues. If a maintenance pass fails during a concurrent partition creation, the reaper tries again on its next interval.
+
+**Missed rotation.** The event log has no `DEFAULT` partition, so nothing absorbs a missed rotation, and the planned defense is an alert. A `DEFAULT` partition is not used because rows accepted there would block creation of the corresponding daily partition. Publishing fails when rotation falls behind and the current UTC day has no partition. The reaper logs routine failures as `failed to run event log maintenance`. The partition pre-creation lag metric comes with HYPERFLEET-1881 and its alert with HYPERFLEET-1882. Until both land, monitor the maintenance errors in subscriber logs.
 
 **Consumer lag** is observable in one SQL query — the topic's allocated head minus each subscription's acknowledged position:
 
@@ -705,7 +707,7 @@ Navigate to the PostgreSQL example directory:
 cd example/postgres
 ```
 
-Start all services: PostgreSQL with the event_store roles, the `migrate` service that applies the event_store migrations, the `maintenance-routine` service that installs the maintenance routine and creates the first partitions, the publisher, and two subscribers.
+Start PostgreSQL, the `migrate` service that applies the event store migrations, the `maintenance-routine` service that runs the routine once to create the first partitions, the publisher, and two subscribers.
 
 ```bash
 docker-compose up -d

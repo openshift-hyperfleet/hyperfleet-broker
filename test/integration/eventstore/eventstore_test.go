@@ -388,3 +388,124 @@ func TestEventStoreRolePermissions(t *testing.T) {
 			"the check must cover the operator's login and the role it holds")
 	})
 }
+
+func TestMaintenanceRoutine(t *testing.T) {
+	const db = "es_maintenance"
+	newEventStoreDatabase(t, db, false)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	owner, err := connectAs(ctx, migrateRole, db)
+	require.NoError(t, err)
+	defer testutil.CloseConn(owner)
+	require.NoError(t, eventstore.Migrate(ctx, owner))
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	old := today.AddDate(0, 0, -10)
+	oldPartition := "broker_events_" + old.Format("20060102")
+	tomorrowPartition := "broker_events_" + today.AddDate(0, 0, 1).Format("20060102")
+	_, err = owner.Exec(ctx, fmt.Sprintf(`
+		SELECT event_store.broker_maintenance(259200);
+		CREATE TABLE event_store.%s PARTITION OF event_store.broker_events
+			FOR VALUES FROM ('%s') TO ('%s');
+		DROP TABLE event_store.%s;`,
+		oldPartition, old.Format(time.RFC3339), old.AddDate(0, 0, 1).Format(time.RFC3339), tomorrowPartition))
+	require.NoError(t, err)
+
+	_, err = owner.Exec(ctx, `
+		INSERT INTO event_store.broker_events (topic, seq, payload, created_at)
+		SELECT 't', seq, '{}', CASE WHEN seq <= 5 THEN $1::timestamptz ELSE $2::timestamptz END
+		FROM generate_series(1, 7) AS seq`, old, today)
+	require.NoError(t, err)
+	_, err = owner.Exec(ctx, `
+		INSERT INTO event_store.broker_ranges (topic, subscription_id, range_start, range_end, state, owner, lease_expires)
+			VALUES ('t', 's', 0, 3, 'done', 'o', NOW()),
+			       ('t', 's', 3, 5, 'pending', 'o', NOW()),
+			       ('t', 's', 5, 7, 'pending', 'o', NOW()),
+			       ('u', 's', 0, 2, 'pending', 'o', NOW());
+		INSERT INTO event_store.broker_cursors (topic, subscription_id, acked, reserved) VALUES ('t', 's', 3, 7);
+		INSERT INTO event_store.broker_subscriptions (topic, subscription_id, last_seen)
+			VALUES ('t', 's', '2026-01-01T00:00:00Z');`)
+	require.NoError(t, err)
+
+	app, err := connectAs(ctx, appRole, db)
+	require.NoError(t, err)
+	defer testutil.CloseConn(app)
+
+	if !t.Run("runtime can execute the routine", func(t *testing.T) {
+		_, err := app.Exec(ctx, `SELECT broker_maintenance(259200)`)
+		require.NoError(t, err)
+	}) {
+		return
+	}
+
+	t.Run("EXECUTE is revoked from PUBLIC", func(t *testing.T) {
+		var publicExecute bool
+		require.NoError(t, owner.QueryRow(ctx, `
+			SELECT has_function_privilege('public', 'event_store.broker_maintenance(double precision)', 'EXECUTE')
+		`).Scan(&publicExecute))
+		assert.False(t, publicExecute)
+
+		rows, err := owner.Query(ctx, `
+			SELECT COALESCE(r.rolname, 'PUBLIC')
+			FROM pg_proc p
+			CROSS JOIN LATERAL aclexplode(p.proacl) a
+			LEFT JOIN pg_roles r ON r.oid = a.grantee
+			WHERE p.oid = 'event_store.broker_maintenance(double precision)'::regprocedure
+			  AND a.privilege_type = 'EXECUTE'`)
+		require.NoError(t, err)
+		grantees, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{migrateRole, appRole}, grantees)
+	})
+
+	t.Run("routine is hardened", func(t *testing.T) {
+		var securityDefiner bool
+		var settings []string
+		var functionOwner string
+		require.NoError(t, owner.QueryRow(ctx, `
+			SELECT prosecdef, proconfig, pg_get_userbyid(proowner)
+			FROM pg_proc
+			WHERE oid = 'event_store.broker_maintenance(double precision)'::regprocedure
+		`).Scan(&securityDefiner, &settings, &functionOwner))
+		assert.True(t, securityDefiner)
+		assert.Equal(t, []string{"search_path=event_store, pg_temp"}, settings)
+		assert.Equal(t, migrateRole, functionOwner)
+	})
+
+	t.Run("rotation and cleanup only", func(t *testing.T) {
+		var partitionOwner string
+		require.NoError(t, owner.QueryRow(ctx, `
+			SELECT pg_get_userbyid(c.relowner)
+			FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+			WHERE i.inhparent = 'event_store.broker_events'::regclass AND c.relname = $1
+		`, tomorrowPartition).Scan(&partitionOwner))
+		assert.Equal(t, migrateRole, partitionOwner)
+
+		var oldPartitionExists bool
+		require.NoError(t, owner.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`,
+			"event_store."+oldPartition).Scan(&oldPartitionExists))
+		assert.False(t, oldPartitionExists)
+
+		var sequences []int64
+		require.NoError(t, owner.QueryRow(ctx, `
+			SELECT array_agg(seq ORDER BY seq) FROM event_store.broker_events WHERE topic = 't'
+		`).Scan(&sequences))
+		assert.Equal(t, []int64{6, 7}, sequences)
+
+		var rangesUnchanged, cursorsUnchanged, subscriptionsUnchanged bool
+		require.NoError(t, owner.QueryRow(ctx, `
+			SELECT
+				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
+					AND range_start = 5 AND range_end = 7 AND state = 'pending') FROM event_store.broker_ranges),
+				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
+					AND acked = 3 AND reserved = 7) FROM event_store.broker_cursors),
+				(SELECT count(*) = 1 AND bool_and(topic = 't' AND subscription_id = 's'
+					AND last_seen = '2026-01-01T00:00:00Z') FROM event_store.broker_subscriptions)
+		`).Scan(&rangesUnchanged, &cursorsUnchanged, &subscriptionsUnchanged))
+		assert.True(t, rangesUnchanged, "only the pending range overlapping retained events should remain")
+		assert.True(t, cursorsUnchanged)
+		assert.True(t, subscriptionsUnchanged)
+	})
+}

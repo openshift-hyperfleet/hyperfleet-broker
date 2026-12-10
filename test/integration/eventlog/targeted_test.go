@@ -418,6 +418,54 @@ func TestRetryScopePerSubscription(t *testing.T) {
 	}
 }
 
+func TestRetentionReaperRotatesPartitions(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, sharedPostgresDSN)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	old := today.AddDate(0, 0, -10)
+	fixture := today.AddDate(0, 0, -3)
+	oldPartition := "broker_events_" + old.Format("20060102")
+	fixturePartition := "broker_events_" + fixture.Format("20060102")
+	tomorrowPartition := "broker_events_" + today.AddDate(0, 0, 1).Format("20060102")
+	_, err = pool.Exec(ctx, fmt.Sprintf(`
+		DROP TABLE event_store.%s;
+		CREATE TABLE event_store.%s PARTITION OF event_store.broker_events
+			FOR VALUES FROM ('%s') TO ('%s');
+		ALTER TABLE event_store.%s OWNER TO %s;
+		CREATE TABLE IF NOT EXISTS event_store.%s PARTITION OF event_store.broker_events
+			FOR VALUES FROM ('%s') TO ('%s');
+		ALTER TABLE event_store.%s OWNER TO %s;`,
+		tomorrowPartition, oldPartition, old.Format(time.RFC3339), old.AddDate(0, 0, 1).Format(time.RFC3339),
+		oldPartition, testutil.EventStoreMigrateRole,
+		fixturePartition, fixture.Format(time.RFC3339), fixture.AddDate(0, 0, 1).Format(time.RFC3339),
+		fixturePartition, testutil.EventStoreMigrateRole))
+	require.NoError(t, err)
+
+	configMap := postgresConfigMap(sharedAppDSN)
+	configMap["broker.postgres.retention"] = "72h"
+	sub, err := broker.NewSubscriber(testutil.NewTestLogger(), "rotation-sub", testutil.NewTestMetrics(t), configMap)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, sub.Close()) }()
+	require.NoError(t, sub.Subscribe(ctx, "rotation-topic", func(context.Context, *event.Event) error { return nil }))
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var oldExists, tomorrowExists, fixtureExists bool
+		require.NoError(c, pool.QueryRow(ctx, `
+			SELECT count(*) FILTER (WHERE c.relname = $1) > 0,
+			       count(*) FILTER (WHERE c.relname = $2) > 0,
+			       count(*) FILTER (WHERE c.relname = $3) > 0
+			FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+			WHERE i.inhparent = 'event_store.broker_events'::regclass
+		`, oldPartition, tomorrowPartition, fixturePartition).Scan(&oldExists, &tomorrowExists, &fixtureExists))
+		assert.False(c, oldExists, "the reaper should drop the expired partition")
+		assert.True(c, tomorrowExists, "the reaper should create tomorrow's partition")
+		assert.True(c, fixtureExists, "the reaper should keep the partition within retention")
+	}, 15*time.Second, 100*time.Millisecond)
+}
+
 // TestCursorReconciliationPastRetentionBoundary proves the reaper's
 // retention-boundary reconciliation: a cursor stalled below events that
 // were dropped with their partition advances past them, and the next

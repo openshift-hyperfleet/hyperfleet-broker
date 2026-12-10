@@ -1,17 +1,9 @@
--- TODO(HYPERFLEET-1878): delete this file when the routine ships as an
--- event_store migration.
---
--- Stand-in for the event_store maintenance routine until HYPERFLEET-1878
--- ships it as a migration. The tables come from the event_store migrations
--- (broker/eventstore/migrations). This file holds only the routine that the
--- backend's retention reaper invokes. Install it as event_store_migrate.
--- It follows ADR-0031: SECURITY DEFINER owned by the migration role, a
--- fixed search_path, qualified references, and EXECUTE for event_store_app.
+-- Runs as event_store_migrate, which owns the routine and the partitions it creates.
+-- There is no DEFAULT partition because rows it accepts would block creation of
+-- the corresponding daily partition.
+-- Callers pass the retention window. The shortest window governs partition drops
+-- across the database.
 
--- broker_maintenance rotates the event log's daily partitions and cleans
--- pending ranges below the retention boundary. The retention reaper
--- invokes it with the configured retention window; the one-day
--- pre-create margin is fixed inside. All date math runs in UTC.
 CREATE OR REPLACE FUNCTION event_store.broker_maintenance(p_retention_secs double precision)
 RETURNS void
 LANGUAGE plpgsql
@@ -24,13 +16,13 @@ DECLARE
     part text;
     cutoff timestamptz;
     part_row record;
+    dropped boolean := false;
 BEGIN
     PERFORM set_config('TimeZone', 'utc', true);
     today_date := (now() AT TIME ZONE 'utc')::date;
     cutoff := now() - make_interval(secs => p_retention_secs);
 
-    -- Partition pre-creation: today and one day ahead, so inserts never
-    -- land on a missing partition.
+    -- Pre-create today's and tomorrow's UTC partitions.
     FOREACH d IN ARRAY ARRAY[today_date, today_date + 1] LOOP
         part := 'broker_events_' || to_char(d, 'YYYYMMDD');
         EXECUTE format(
@@ -49,18 +41,25 @@ BEGIN
             d := to_date(substring(part_row.relname from '[0-9]{8}$'), 'YYYYMMDD');
             IF ((d + 1)::timestamp AT TIME ZONE 'utc') < cutoff THEN
                 EXECUTE format('DROP TABLE IF EXISTS event_store.%I', part_row.relname);
+                dropped := true;
             END IF;
         END IF;
     END LOOP;
 
-    -- Pending-range cleanup: ranges entirely below the oldest retained
-    -- sequence of their topic; a topic with no retained rows has all of
-    -- its ranges qualify.
-    DELETE FROM event_store.broker_ranges br
-    WHERE NOT EXISTS (
-        SELECT 1 FROM event_store.broker_events e
-        WHERE e.topic = br.topic AND e.seq <= br.range_end
-    );
+    -- Delete done and pending ranges entirely below their topic's oldest
+    -- retained sequence. If a topic has no retained events, every range qualifies.
+    -- The oldest sequence moves only when a partition is dropped, so other passes skip this.
+    IF dropped THEN
+        DELETE FROM event_store.broker_ranges br
+        USING (
+            SELECT t.topic,
+                   (SELECT e.seq FROM event_store.broker_events e
+                    WHERE e.topic = t.topic ORDER BY e.seq LIMIT 1) AS oldest
+            FROM (SELECT DISTINCT topic FROM event_store.broker_ranges) t
+        ) b
+        WHERE br.topic = b.topic
+          AND (b.oldest IS NULL OR br.range_end < b.oldest);
+    END IF;
 END;
 $$;
 
