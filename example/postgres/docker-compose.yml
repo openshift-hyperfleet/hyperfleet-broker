@@ -36,11 +36,7 @@ services:
       - ./broker.yaml:/app/broker.yaml:ro
     command: ["./migrate"]
 
-  # TODO(HYPERFLEET-1878): remove this service when the routine ships as a
-  # migration; the app services then depend on migrate.
-  # Installs the maintenance routine, then creates the partitions for today
-  # and tomorrow. The routine is the integration suite's stand-in until
-  # HYPERFLEET-1878 ships it as a migration.
+  # Creates today's and tomorrow's partitions before the publisher starts.
   maintenance-routine:
     image: postgres:16-alpine
     container_name: postgres-example-maintenance-routine
@@ -49,15 +45,12 @@ services:
         condition: service_completed_successfully
     environment:
       PGPASSWORD: event_store_migrate
-    volumes:
-      - ../../test/integration/testutil/maintenance_routine.sql:/sql/maintenance-routine.sql:ro
     command:
       - psql
       - "--host=postgres"
       - "--username=event_store_migrate"
       - "--dbname=event_store"
       - "--set=ON_ERROR_STOP=1"
-      - "--file=/sql/maintenance-routine.sql"
       - "--command=SELECT event_store.broker_maintenance(86400)"
 
   publisher:
